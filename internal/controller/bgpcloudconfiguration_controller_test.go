@@ -64,6 +64,9 @@ func configTestScheme() *runtime.Scheme {
 
 	s.AddKnownTypeWithName(FRRConfigurationGVK.GroupVersion().WithKind("FRRConfiguration"), &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(FRRConfigurationGVK.GroupVersion().WithKind("FRRConfigurationList"), &unstructured.UnstructuredList{})
+
+	s.AddKnownTypeWithName(MachineGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(MachineGVK.GroupVersion().WithKind("MachineList"), &unstructured.UnstructuredList{})
 	return s
 }
 

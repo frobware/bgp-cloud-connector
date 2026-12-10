@@ -132,4 +132,7 @@ var (
 	RouteAdvertisementsGVK = schema.GroupVersionKind{
 		Group: "k8s.ovn.org", Version: "v1", Kind: "RouteAdvertisements",
 	}
+	MachineGVK = schema.GroupVersionKind{
+		Group: "machine.openshift.io", Version: "v1beta1", Kind: "Machine",
+	}
 )

@@ -66,6 +66,7 @@ import (
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=machine.openshift.io,resources=machines,verbs=get;list;watch
 // +kubebuilder:rbac:groups=config.openshift.io,resources=infrastructures,verbs=get
 // +kubebuilder:rbac:groups=cloudcredential.openshift.io,resources=credentialsrequests,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups="",resources=secrets,resourceNames=bgp-cloud-connector-aws-credentials,verbs=get,namespace=openshift-bgp-cloud-connector
@@ -82,6 +83,10 @@ type BGPCloudConfigurationReconciler struct {
 	// Recorder emits Events on notable transitions. It is nil in unit tests
 	// that construct the reconciler directly; emitEvent tolerates that.
 	Recorder record.EventRecorder
+	// MachinesServed is set when the cluster serves machine.openshift.io
+	// Machines. Only then is a router whose Machine is being deleted marked
+	// as retiring, and Machines watched.
+	MachinesServed bool
 }
 
 // emitEvent records an Event, tolerating a nil Recorder so unit tests that omit
@@ -564,6 +569,11 @@ func routerInventoryHash(complete, incomplete []platform.RouterNode) string {
 		if node.ForwardingOnly {
 			_, _ = fmt.Fprint(hash, "forwarding-only\x00")
 		}
+
+		// Likewise retiring nodes, whose release needs a cloud pass.
+		if node.Retiring {
+			_, _ = fmt.Fprint(hash, "retiring\x00")
+		}
 	}
 	return fmt.Sprintf("%x", hash.Sum(nil))
 }
@@ -762,7 +772,8 @@ func getInfrastructureName(ctx context.Context, c client.Client) (string, error)
 }
 
 func (r *BGPCloudConfigurationReconciler) listNodes(ctx context.Context, config *networkingapi.BGPCloudConfiguration, requireCloudMetadata bool) (complete []platform.RouterNode, incomplete []platform.RouterNode, err error) {
-	speakers, incomplete, err := r.listNodesForSelector(ctx, config.Spec.RouterNodeSelector, false, requireCloudMetadata)
+	retiring := r.retiringNodeUIDs(ctx)
+	speakers, incomplete, err := r.listNodesForSelector(ctx, config.Spec.RouterNodeSelector, false, requireCloudMetadata, retiring)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -775,14 +786,14 @@ func (r *BGPCloudConfigurationReconciler) listNodes(ctx context.Context, config 
 	if len(config.Spec.ForwardingNodeSelector) == 0 {
 		return speakers, incomplete, nil
 	}
-	forwarding, forwardingIncomplete, err := r.listNodesForSelector(ctx, config.Spec.ForwardingNodeSelector, true, requireCloudMetadata)
+	forwarding, forwardingIncomplete, err := r.listNodesForSelector(ctx, config.Spec.ForwardingNodeSelector, true, requireCloudMetadata, retiring)
 	if err != nil {
 		return nil, nil, err
 	}
 	return appendAbsentNodes(speakers, forwarding), appendAbsentNodes(incomplete, forwardingIncomplete), nil
 }
 
-func (r *BGPCloudConfigurationReconciler) listNodesForSelector(ctx context.Context, selector map[string]string, forwardingOnly, requireCloudMetadata bool) (complete []platform.RouterNode, incomplete []platform.RouterNode, err error) {
+func (r *BGPCloudConfigurationReconciler) listNodesForSelector(ctx context.Context, selector map[string]string, forwardingOnly, requireCloudMetadata bool, retiring map[string]types.UID) (complete []platform.RouterNode, incomplete []platform.RouterNode, err error) {
 	nodeList := &corev1.NodeList{}
 	sel := labels.SelectorFromSet(selector)
 	if err := r.List(ctx, nodeList, client.MatchingLabelsSelector{Selector: sel}); err != nil {
@@ -797,6 +808,9 @@ func (r *BGPCloudConfigurationReconciler) listNodesForSelector(ctx context.Conte
 			ProviderID:     node.Spec.ProviderID,
 			Zone:           node.Labels["topology.kubernetes.io/zone"],
 			ForwardingOnly: forwardingOnly,
+			// The UID check keeps a deleting Machine that still names an
+			// earlier node of the same name from retiring this one.
+			Retiring: node.UID != "" && retiring[node.Name] == node.UID,
 		}
 		for _, addr := range node.Status.Addresses {
 			if addr.Type == corev1.NodeInternalIP {
@@ -1034,14 +1048,86 @@ func nodeRelevantChangePredicate() predicate.Predicate {
 	}
 }
 
+// machineDeletionStartedPredicate passes a Machine update only when the
+// Machine starts being deleted.
+func machineDeletionStartedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld.GetDeletionTimestamp() == nil && e.ObjectNew.GetDeletionTimestamp() != nil
+		},
+	}
+}
+
+// ServesMachines reports whether the cluster serves machine.openshift.io
+// Machines. A cluster without them answers false with no error; any other
+// discovery failure is returned.
+func ServesMachines(mapper meta.RESTMapper) (bool, error) {
+	_, err := mapper.RESTMapping(MachineGVK.GroupKind(), MachineGVK.Version)
+	switch {
+	case err == nil:
+		return true, nil
+	case meta.IsNoMatchError(err):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// retiringNodeUIDs returns, by node name, the UID of each node whose Machine
+// is being deleted. A failed lookup is logged and marks no node: releasing a
+// router's cloud attachments needs a deleting Machine, not the absence of an
+// answer.
+func (r *BGPCloudConfigurationReconciler) retiringNodeUIDs(ctx context.Context) map[string]types.UID {
+	if !r.MachinesServed {
+		return nil
+	}
+
+	machines := &unstructured.UnstructuredList{}
+	machines.SetGroupVersionKind(MachineGVK.GroupVersion().WithKind("MachineList"))
+	if err := r.List(ctx, machines); err != nil {
+		logf.FromContext(ctx).Info("listing Machines failed; no router is treated as retiring", "error", err)
+		return nil
+	}
+
+	uids := make(map[string]types.UID)
+	for _, m := range machines.Items {
+		if m.GetDeletionTimestamp() == nil {
+			continue
+		}
+
+		name, _, _ := unstructured.NestedString(m.Object, "status", "nodeRef", "name")
+		uid, _, _ := unstructured.NestedString(m.Object, "status", "nodeRef", "uid")
+		if name == "" || uid == "" {
+			continue
+		}
+		uids[name] = types.UID(uid)
+	}
+	return uids
+}
+
 // SetupWithManager watches only APIs that exist on every cluster the
-// operator can be installed on. FRRConfiguration is not one of them: CNO
-// creates that CRD in response to the patch this controller applies in
-// Phase 1, so demanding it here would mean the manager could only start
-// on a cluster where its own work had already been done. Drift on the
-// FRRConfigurations we write is picked up by ResyncInterval instead.
+// operator can be installed on, and Machines where MachinesServed says
+// they exist. FRRConfiguration is not one of them: CNO creates that CRD in
+// response to the patch this controller applies in Phase 1, so demanding
+// it here would mean the manager could only start on a cluster where its
+// own work had already been done. Drift on the FRRConfigurations we write
+// is picked up by ResyncInterval instead.
 func (r *BGPCloudConfigurationReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr)
+	if r.MachinesServed {
+		machine := &unstructured.Unstructured{}
+		machine.SetGroupVersionKind(MachineGVK)
+		b = b.Watches(machine, handler.EnqueueRequestsFromMapFunc(
+			func(_ context.Context, _ client.Object) []reconcile.Request {
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: SingletonName}}}
+			},
+		), builder.WithPredicates(machineDeletionStartedPredicate()))
+	}
+
+	return b.
 		For(&networkingapi.BGPCloudConfiguration{}).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(
 			func(_ context.Context, _ client.Object) []reconcile.Request {

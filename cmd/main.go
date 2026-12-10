@@ -240,11 +240,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	machinesServed, err := controller.ServesMachines(mgr.GetRESTMapper())
+	if err != nil {
+		setupLog.Error(err, "unable to tell whether Machines are served; retiring routers will not be released")
+	}
+	setupLog.Info("Machine API", "served", machinesServed)
+
 	if err := (&controller.BGPCloudConfigurationReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
 		//nolint:staticcheck // Keep the legacy recorder API until controller-runtime's EventRecorder migration is complete.
-		Recorder: mgr.GetEventRecorderFor("bgpcloudconfiguration"),
+		Recorder:       mgr.GetEventRecorderFor("bgpcloudconfiguration"),
+		MachinesServed: machinesServed,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "BGPCloudConfiguration")
 		os.Exit(1)

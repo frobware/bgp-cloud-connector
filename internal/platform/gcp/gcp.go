@@ -116,12 +116,25 @@ func (p *Platform) ReconcileNodes(ctx context.Context, nodes []platform.RouterNo
 		return nil
 	}
 
-	routerNodes, err := toRouterNodes(nodes)
+	// A retiring router's Machine is being deleted, and GCP refuses to
+	// delete an instance that a spoke still links. Leaving it out of the
+	// desired set releases its spoke membership and its peers, the same as
+	// for a router that left the selection, and lets the instance go.
+	active := make([]platform.RouterNode, 0, len(nodes))
+	for _, node := range nodes {
+		if node.Retiring {
+			logger.Info("releasing the NCC spoke membership and Cloud Router peers of a retiring router", "node", node.Name)
+			continue
+		}
+		active = append(active, node)
+	}
+
+	routerNodes, err := toRouterNodes(active)
 	if err != nil {
 		return err
 	}
 
-	forwardingNodes := make([]platform.RouterNode, 0, len(nodes))
+	forwardingNodes := make([]platform.RouterNode, 0, len(active))
 	var unknownNodes []platform.RouterNode
 	var forwardingErrs []error
 	for i, node := range routerNodes {
@@ -130,11 +143,11 @@ func (p *Platform) ReconcileNodes(ctx context.Context, nodes []platform.RouterNo
 			platform.RecordCloudAPIError(platform.PlatformGCP, platform.OpNodeForwarding)
 			forwardingErrs = append(forwardingErrs, fmt.Errorf("node %q: %w", node.Name, err))
 			if !known {
-				unknownNodes = append(unknownNodes, nodes[i])
+				unknownNodes = append(unknownNodes, active[i])
 			}
 			continue
 		}
-		forwardingNodes = append(forwardingNodes, nodes[i])
+		forwardingNodes = append(forwardingNodes, active[i])
 		if changed {
 			logger.Info("enabled canIpForward", "instance", node.Name)
 		}
@@ -145,13 +158,14 @@ func (p *Platform) ReconcileNodes(ctx context.Context, nodes []platform.RouterNo
 	}
 	logger.Info("IP forwarding reconciled",
 		"nodeCount", len(forwardingNodes), "unknownNodeCount", len(unknownNodes),
-		"skippedNodeCount", len(nodes)-len(forwardingNodes)-len(unknownNodes))
+		"skippedNodeCount", len(active)-len(forwardingNodes)-len(unknownNodes))
 
 	// selectedSpeakers is every speaker the selection names, however
-	// forwarding went for it. It answers one question only -- is there
-	// anything to peer at all -- because that is a property of the
-	// selection, not of the survivors: with every speaker failed, the
-	// peer list still has to be reconciled, to none.
+	// forwarding went for it and retiring ones included. It answers one
+	// question only -- is there anything to peer at all -- because that is
+	// a property of the selection, not of the survivors: with every
+	// speaker failed or retiring, the peer list still has to be
+	// reconciled, to none.
 	selectedSpeakers := platform.Speakers(nodes)
 	if len(selectedSpeakers) == 0 {
 		return forwardingErr

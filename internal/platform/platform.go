@@ -16,6 +16,10 @@ type RouterNode struct {
 	ProviderID string
 	// ForwardingOnly marks a node that is not a BGP speaker.
 	ForwardingOnly bool
+	// Retiring marks a selected node whose Machine is being deleted. A cloud
+	// whose resources hold a reference to the instance releases them, so
+	// that the instance can be deleted; the others reconcile it as usual.
+	Retiring bool
 }
 
 // Speakers returns the nodes that are BGP speakers.

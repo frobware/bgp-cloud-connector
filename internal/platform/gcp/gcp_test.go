@@ -70,13 +70,21 @@ func (c *recordingCompute) ClearPeers(context.Context, string, string) (bool, er
 // recordingNCC reports the spokes that already exist and records every call
 // that would change them.
 type recordingNCC struct {
-	existing []string
-	deleted  []string
-	updated  []string
+	existing   []string
+	deleted    []string
+	updated    []string
+	spokeNodes [][]string
 }
 
-func (n *recordingNCC) ReconcileSpoke(_ context.Context, spokeName, _ string, _ []RouterNode, _ bool) (bool, error) {
+func (n *recordingNCC) ReconcileSpoke(_ context.Context, spokeName, _ string, nodes []RouterNode, _ bool) (bool, error) {
 	n.updated = append(n.updated, spokeName)
+
+	names := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		names = append(names, node.Name)
+	}
+	n.spokeNodes = append(n.spokeNodes, names)
+
 	return false, nil
 }
 
@@ -256,5 +264,62 @@ func TestReconcileNodes_UnknownForwardingPreservesExistingPeer(t *testing.T) {
 	}
 	if len(compute.preservedNodes) != 1 || compute.preservedNodes[0].Name != "unknown" {
 		t.Errorf("preserved nodes = %v, want only unknown", compute.preservedNodes)
+	}
+}
+
+// TestReconcileNodes_RetiringRouterLeavesSpokeAndPeers covers a router
+// whose Machine is being deleted while another router remains. GCP refuses
+// to delete an instance that an NCC spoke still links, so the retiring
+// router has to leave the spoke, and its peers go with it, while the other
+// router keeps both.
+func TestReconcileNodes_RetiringRouterLeavesSpokeAndPeers(t *testing.T) {
+	compute := &recordingCompute{topology: testTopology()}
+	ncc := &recordingNCC{existing: []string{"cluster-bgp-spoke-0"}}
+	nodes := []platform.RouterNode{
+		{Name: "retiring", ProviderID: "gce://project/us-east1-b/retiring", Zone: "us-east1-b", PrivateIP: "10.0.128.2", Retiring: true},
+		{Name: "staying", ProviderID: "gce://project/us-east1-c/staying", Zone: "us-east1-c", PrivateIP: "10.0.128.3"},
+	}
+
+	if err := testPlatform(compute, ncc).ReconcileNodes(context.Background(), nodes); err != nil {
+		t.Fatalf("ReconcileNodes: %v", err)
+	}
+
+	if len(ncc.spokeNodes) != 1 || strings.Join(ncc.spokeNodes[0], ",") != "staying" {
+		t.Errorf("spoke nodes = %v, want [[staying]]", ncc.spokeNodes)
+	}
+	if len(compute.peerNodes) != 1 || compute.peerNodes[0].Name != "staying" {
+		t.Errorf("peer nodes = %v, want only staying", compute.peerNodes)
+	}
+	if len(compute.preservedNodes) != 0 {
+		t.Errorf("preserved nodes = %v, want none", compute.preservedNodes)
+	}
+	if compute.canIPForward != 1 {
+		t.Errorf("EnsureCanIPForward called %d times, want 1: a retiring router is not prepared for forwarding", compute.canIPForward)
+	}
+}
+
+// TestReconcileNodes_AllRoutersRetiringReleasesThem covers the last
+// router's Machine being deleted. The selection is not empty, so this is not
+// the label gap the empty-list guard protects: the retiring router's spoke
+// and peers are released like any other departed router's.
+func TestReconcileNodes_AllRoutersRetiringReleasesThem(t *testing.T) {
+	compute := &recordingCompute{topology: testTopology()}
+	ncc := &recordingNCC{existing: []string{"cluster-bgp-spoke-0"}}
+	nodes := []platform.RouterNode{
+		{Name: "retiring", ProviderID: "gce://project/us-east1-b/retiring", Zone: "us-east1-b", PrivateIP: "10.0.128.2", Retiring: true},
+	}
+
+	if err := testPlatform(compute, ncc).ReconcileNodes(context.Background(), nodes); err != nil {
+		t.Fatalf("ReconcileNodes: %v", err)
+	}
+
+	if len(ncc.deleted) != 1 || ncc.deleted[0] != "cluster-bgp-spoke-0" {
+		t.Errorf("deleted spokes %v, want [cluster-bgp-spoke-0]", ncc.deleted)
+	}
+	if compute.reconcilePeers != 1 || len(compute.peerNodes) != 0 || len(compute.preservedNodes) != 0 {
+		t.Errorf("ReconcilePeers called %d times with peers %v preserved %v, want once with none", compute.reconcilePeers, compute.peerNodes, compute.preservedNodes)
+	}
+	if compute.canIPForward != 0 {
+		t.Errorf("EnsureCanIPForward called %d times, want 0", compute.canIPForward)
 	}
 }
